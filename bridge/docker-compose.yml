@@ -1,0 +1,9 @@
+services:
+  fan-bridge:
+    build: .
+    container_name: fan-bridge
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data

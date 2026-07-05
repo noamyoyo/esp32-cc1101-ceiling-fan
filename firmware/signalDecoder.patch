@@ -1,0 +1,65 @@
+Patch for rtl_433_ESP's signalDecoder.cpp — exposes the raw pulse train of an unparsed/undecoded
+signal as a compact string over MQTT, so the bridge can decode a non-standard protocol from it.
+
+Without this, PUBLISH_UNPARSED only logs the raw pulses to serial (rtl_433's own logprintf) — not
+useful for a bridge that needs to read them over MQTT.
+
+Apply to: .pio/libdeps/<env>/rtl_433_ESP/src/signalDecoder.cpp (path depends on your PlatformIO env
+name — this is a *vendored library* file fetched by PlatformIO, not part of your own source tree, so
+this patch needs to be reapplied any time the library is re-fetched, e.g. after deleting .pio/).
+
+Find the PUBLISH_UNPARSED block (search for `#ifdef PUBLISH_UNPARSED`), and the `data_make(...)` call
+inside it that looks like:
+
+    data_t* data;
+    data = data_make(
+                "model", "",      DATA_STRING,  "undecoded signal",
+                "protocol", "",   DATA_STRING,  "signal parsing failed",
+                "duration", "",   DATA_INT,     rtl_pulses->signalDuration,
+                "rssi", "", DATA_INT,     rtl_pulses->signalRssi,
+                "pulses", "",     DATA_INT,     rtl_pulses->num_pulses,
+                ...
+
+Immediately BEFORE that data_make(...) call, insert:
+
+    // Build compressed Pilight-style pulse string (c:indices;p:types@) so the
+    // raw pulse train fits in the MQTT JSON buffer.
+    static char pdata[900];
+    {
+      int types[16]; int nt = 0; int o = 0;
+      o += snprintf(pdata + o, sizeof(pdata) - o, "c:");
+      for (int i = 0; i < rtl_pulses->num_pulses && o < (int)sizeof(pdata) - 40; i++) {
+        for (int ph = 0; ph < 2; ph++) {
+          int d = ph ? rtl_pulses->gap[i] : rtl_pulses->pulse[i];
+          int idx = -1;
+          for (int j = 0; j < nt; j++) { int df = types[j] > d ? types[j] - d : d - types[j]; if (df < 200) { idx = j; break; } }
+          if (idx < 0 && nt < 16) { types[nt] = d; idx = nt; nt++; }
+          if (idx < 0) idx = 0;
+          pdata[o++] = (char)('0' + idx);
+        }
+      }
+      o += snprintf(pdata + o, sizeof(pdata) - o, ";p:");
+      for (int j = 0; j < nt; j++) o += snprintf(pdata + o, sizeof(pdata) - o, "%s%d", j ? "," : "", types[j]);
+      snprintf(pdata + o, sizeof(pdata) - o, "@");
+    }
+
+Then add one more field line into the data_make(...) call itself, right after the "pulses" line:
+
+                "pulsesString", "", DATA_STRING, pdata,
+
+Result: the MQTT payload for an undecoded signal gains a "pulsesString" field containing something
+like:
+
+    c:0123232332...;p:7377,1078,725,340@
+
+Format (same convention as Pilight raw): "c:" is a string of digit-indices, one digit per pulse
+half-edge (mark, then gap, per sample), where each digit indexes into the "p:" list of distinct pulse
+durations (µs) seen in this capture (durations within 200µs of each other are treated as the same
+"type" — that's the pulse-clustering rtl_433's own analyzer does). This is exactly the shape
+bridge/bridge.py's decode_rx() expects.
+
+Two unrelated build fixes needed when combining rtl_433_ESP + ESPiLight in one PlatformIO env
+(multiple-definition link errors from vendored lib duplication):
+  - delete .pio/libdeps/<env>/rtl_433_ESP/src/rtl_433/decoder_util copy.c   (stray duplicate file)
+  - delete .pio/libdeps/<env>/ESPiLight/src/tools/aprintf.cpp               (duplicate of rtl_433's
+    own aprintf, identical implementation, causes a duplicate-symbol link error)
